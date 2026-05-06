@@ -1,5 +1,153 @@
 # TradingView MCP — Claude Instructions
 
+> Personal fork by Vinicius Ramos. Forked from `tradesdontlie/tradingview-mcp` and extended with `strategy_tester.*` namespace, freshness helpers, server-side WS backtest, scanner, authenticated HTTP. Some upstream code paths were broken on TradingView 3.x and are patched here.
+
+## Working agreement (read this first)
+
+These rules apply to every change in this repo. They override default behavior.
+
+1. **Commit per change.** Após cada modificação que faça sentido em si (fix, feature, refactor pequeno) → `git commit`. Não acumule múltiplas mudanças não-relacionadas no mesmo commit. Mensagens em inglês, imperativo, com corpo explicando o **por quê** quando não-óbvio.
+
+2. **Loop de aprendizado contínuo: errar → consertar → consolidar → rodar.** Ao encontrar QUALQUER problema:
+   - Conserte de forma definitiva (não workaround). Identifique a causa raiz.
+   - Documente no `docs/` (ou nos comentários do código quando o código é o melhor lugar) o que era a expectativa errada e o que é a verdade observada.
+   - Atualize/adicione testes que prendem essa lição.
+   - Atualize CLAUDE.md / docs onde fizer sentido para a próxima sessão não cair na mesma armadilha.
+   - Rode (testes, smoke, runtime) pra confirmar.
+
+3. **Soluções sistemáticas que poupem tokens e rodem rápido.** Sempre que houver uma escolha entre:
+   - Múltiplas chamadas MCP narradas pelo agente vs. **uma chamada que retorna estrutura pronta** → escolha a segunda.
+   - Loop em JS injetado no browser vs. loop no agente → injete e devolva o resultado já agregado.
+   - Pull de dados grandes vs. **summary/canonical schema** → schema canônico.
+   - Heurística do agente vs. determinística no código → determinística.
+   - DOM scrape com regex frágil vs. **API interna** + fallback DOM → API + fallback.
+   - Loop de polling no agente vs. polling com early-exit dentro do tool → tool.
+
+4. **Unit tests onde faz sentido.** Especialmente para:
+   - Parsers / normalizadores (ex: canonical metric mapping, exit-type classifier, panel scrape)
+   - Pure helpers que rodam offline (ex: `analyze`, `_normalizeMetrics`, `classifyExitType`)
+   - Tudo que NÃO precisa de TV runtime para testar.
+   - Tools que requerem TV runtime → smoke test manual + nota no PR.
+   Ao criar uma função pura, escreva o teste no mesmo commit.
+
+## Backtest workflow — the non-obvious patterns (HARD-LEARNED)
+
+Estas são lições reais de runtime contra TV Desktop 3.x. Ignorar = produzir dados errados silenciosamente.
+
+### 1. NÃO scrollar pra forçar bar load
+
+O Strategy Tester PANEL (`[class*="strategyReport"]` ou `[class*="layout__area--bottom"]`) já mostra as métricas computadas sobre **todo o range configurado**, mesmo que o chart visualmente só tenha carregado os últimos N dias de barras. **Use o painel como source-of-truth** — `_scrapePanelMetrics()` em `src/core/strategy_tester.js` faz isso.
+
+```
+panel innerText  →  parsing por label → next-line  →  canonical schema
+```
+
+NÃO faça `chart_scroll_to_date` / `chart_set_visible_range` antes do read — é caro e desnecessário.
+
+### 2. `_reportData.value()` é stale (lazy)
+
+A função interna do TV `_reportData` reflete apenas o que o engine processou com base nas barras ATUALMENTE carregadas no chart. Em 5min/365d a engine só tem ~73 dias loaded até você scrollar. Se você ler `_reportData` direto, vai pegar 22 trades quando o real é 194.
+
+→ **Para metrics canônicas** (net_profit, profit_factor, win_rate, total_trades, max_dd): use o painel scrape.  
+→ **Para arrays detalhados** (trades individuais, equity curve, dateRange config): use `_reportData` mas saiba que pode estar parcial.
+
+### 3. Strategy detection: NÃO usar `is_price_study === false`
+
+Estratégias com `strategy(overlay=true)` têm `is_price_study === true`. O filtro original do upstream pulava elas. **Use:** `s.reportData || s.ordersData || s.performance`.
+
+```js
+for (var i = 0; i < sources.length; i++) {
+  var s = sources[i];
+  if (!s.metaInfo) continue;
+  if (!s.reportData && !s.ordersData && !s.performance) continue;  // ← isso, não is_price_study
+  // ...
+}
+```
+
+### 4. `s.id` em `dataSources()` é função, não property
+
+```js
+var sId = (typeof s.id === 'function') ? s.id() : s.id;
+```
+
+Comparação direta `s.id === "vBjwz3"` sempre falha (compara function com string).
+
+### 5. `[data-name="backtesting"]` foi removido
+
+Em TV 3.x. Use cascade:
+```js
+var panel = document.querySelector('[data-name="backtesting"]')
+  || document.querySelector('[class*="strategyReport"]')
+  || document.querySelector('[class*="layout__area--bottom"]');
+```
+
+### 6. Estrutura do `reportData`
+
+```
+reportData = {
+  currency, settings: { dateRange: { backtest: {from, to}, trade: {...} } },
+  buyHold[], buyHoldPercent[],
+  filledOrders[], trades[],
+  performance: {
+    sharpeRatio, sortinoRatio,
+    maxStrategyDrawDown, maxStrategyDrawDownPercent,
+    maxStrategyRunUp, maxStrategyRunUpPercent,
+    buyHoldReturn, buyHoldReturnPercent,
+    avgMarginUsed, maxMarginUsed,
+    all: {  // ← métricas REAIS de win/loss/totalTrades aqui
+      netProfit, netProfitPercent,
+      profitFactor, percentProfitable, totalTrades,
+      numberOfWiningTrades, numberOfLosingTrades,
+      avgTrade, avgWinTrade, avgLosTrade,
+      avgTradePercent, avgWinTradePercent, avgLosTradePercent,
+      grossProfit, grossLoss, commissionPaid,
+      largestWinTrade, largestLosTrade, ...
+    },
+    long: { ... mesma shape ... },
+    short: { ... mesma shape ... }
+  }
+}
+```
+
+`getSummary` flattens performance + performance.all + prefixa long_/short_.
+
+### 7. Banner "Update report" é silencioso
+
+Após mutar inputs, symbol, ou tf, o painel pode mostrar o banner "Update report" enquanto continua exibindo dados antigos. **Toda mutação que afeta strategy** chama `ensureReportFresh()` automaticamente:
+- `chart_set_symbol`, `chart_set_timeframe`, `chart_set_visible_range`
+- `indicator_set_inputs`, `indicator_toggle_visibility`
+- `strategy_tester_*` tools
+
+NÃO precise lembrar — está embutido. Mas se `_reportData` parece stale e o banner não foi clicado, esse é o sinal pra investigar.
+
+### 8. Tester date range é independente do chart range
+
+O Strategy Tester tem seu próprio seletor (botão com texto tipo `"May 6, 2025 — May 6, 2026"`). Mudar o chart visible range NÃO muda o range do tester. Use:
+```
+strategy_tester_set_backtest_range({ preset: "365d" })
+```
+ou via menu DOM (presets: 7d, 30d, 90d, 365d, ytd, all, from_chart) ou `{from, to}` ISO.
+
+### 9. Multi-strategy charts: focar UMA estratégia
+
+Se houver múltiplas strategies attached, o tester só mostra uma. Use:
+```
+strategy_tester_set_active({ study_id })
+```
+Isso esconde todas as outras (`setVisible(false)`) e deixa apenas a alvo visível.
+
+### 10. Lança TV com CDP no macOS
+
+`tv launch` (que faz pkill + spawn) tem falhas em alguns macOS — o `pkill -f TradingView` às vezes não mata o processo principal. Workaround manual confiável:
+```bash
+pkill -9 -f 'TradingView.app/Contents'
+nohup '/Applications/TradingView.app/Contents/MacOS/TradingView' --remote-debugging-port=9222 >/dev/null 2>&1 &
+disown
+```
+Aguardar até `curl http://localhost:9222/json/version` responder.
+
+---
+
 68 tools for reading and controlling a live TradingView Desktop chart via CDP (port 9222).
 
 ## Decision Tree — Which Tool When

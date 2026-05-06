@@ -319,17 +319,27 @@ export async function getStrategyResults({ entity_id, fallback_to_dom = true, ca
   };
 }
 
-// Trade exit-type categorization (Pine signal text patterns)
+// Trade exit-type categorization (Pine signal text patterns).
+// Order matters: more specific must come BEFORE more general (e.g. BE_AFTER_TP1
+// before TP1, FULL_SL before TP). The first match wins.
+//
+// Patterns are derived from real APEX-style strategy comment formats observed
+// in production, e.g.:
+//   "Custom | Short Exit | Full SL @ +2% | -1R ($-47.37)"
+//   "Custom | Short Exit | TP1 @ -4% | +1R ($+46.36) | Closed 50%"
+//   "Custom | Short Exit | BE after TP1 @ -0.1% | +1.03R ($+47.52) | Closed"
+//   "Custom | Short Exit | TP2 @ -10% | +2.5R ($+118.42)"
 const EXIT_PATTERNS = [
   ['FULL_SL',       /full\s*sl|stop\s*loss|hit\s*sl/i],
+  ['BE_AFTER_TP1',  /be\s*after\s*tp1|breakeven\s*after\s*tp1|moved\s*to\s*be/i],
   ['TP3',           /\btp3\b/i],
   ['TP2',           /\btp2\b/i],
-  ['BE_AFTER_TP1',  /be\s*after\s*tp1|breakeven\s*after\s*tp1|moved\s*to\s*be/i],
-  ['TP1_PARTIAL',   /\btp1\b.*partial|partial.*tp1|tp1\s*partial/i],
+  // Partial: TP1 explicitly marked partial OR with "Closed N%" / "Closed 50%" qualifier
+  ['TP1_PARTIAL',   /\btp1\b.*\b(partial|closed\s*\d+\s*%|\d+\s*%\s*close)/i],
   ['TP1',           /\btp1\b/i],
-  ['TP',            /\btp\b/i],
-  ['BE',            /\bbe\b|break\s*even/i],
   ['TRAILING',      /trailing|trail\s*stop/i],
+  ['BE',            /\bbe\b|break[\s-]*even/i],
+  ['TP',            /\btp\b|take[\s-]*profit/i],
 ];
 
 export function classifyExitType(signalText) {
