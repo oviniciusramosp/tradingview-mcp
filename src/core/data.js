@@ -212,10 +212,10 @@ export async function getStrategyResults({ entity_id, fallback_to_dom = true, ca
           var s = sources[i];
           if (!s.metaInfo) continue;
           if (targetId) {
-            var sId = s.id ? (typeof s.id === 'function' ? s.id() : s.id) : null;
+            var sId = (typeof s.id === 'function') ? s.id() : s.id;
             if (sId !== targetId) continue;
           } else {
-            if (s.metaInfo().is_price_study !== false) continue;
+            // Strategy detection: tem reportData/ordersData/performance (NOT relying on is_price_study)
             if (!s.reportData && !s.performance) continue;
           }
           strat = s; break;
@@ -354,10 +354,10 @@ export async function getTrades({ max_trades, entity_id, deep = true } = {}) {
           var s = sources[i];
           if (!s.metaInfo) continue;
           if (targetId) {
-            var sId = s.id ? (typeof s.id === 'function' ? s.id() : s.id) : null;
+            var sId = (typeof s.id === 'function') ? s.id() : s.id;
             if (sId !== targetId) continue;
           } else {
-            if (s.metaInfo().is_price_study !== false) continue;
+            // Strategy detection: tem ordersData/reportData (NOT relying on is_price_study)
             if (!s.ordersData && !s.reportData) continue;
           }
           strat = s; break;
@@ -481,7 +481,8 @@ export async function getEquity() {
         var strat = null;
         for (var i = 0; i < sources.length; i++) {
           var s = sources[i];
-          if (s.metaInfo && s.metaInfo().is_price_study === false && (s.reportData || s.performance)) { strat = s; break; }
+          // Strategy detection: tem reportData/performance (overlay strategies têm is_price_study=true)
+          if (s.metaInfo && (s.reportData || s.performance || s.ordersData)) { strat = s; break; }
         }
         if (!strat) return {data: [], source: 'internal_api', error: 'No strategy found on chart.'};
         var data = [];

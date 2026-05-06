@@ -55,11 +55,15 @@ const METRIC_ALIASES = {
   max_drawdown_pct: [
     'maxDrawdownPercent', 'Max Drawdown %', 'Max drawdown %',
     'Max drawdown (%)', 'maxEquityDrawDownPercent', 'maxDrawDownPercent',
+    'maxStrategyDrawDownPercent', 'maxStrategyDrawdownPercent',
   ],
   max_drawdown_abs: [
     'maxDrawdown', 'Max Drawdown', 'Max drawdown', 'Max drawdown (USD)',
     'maxEquityDrawDown', 'maxDrawDown',
+    'maxStrategyDrawDown', 'maxStrategyDrawdown',
   ],
+  // Add buy & hold and runup for completeness
+  // (not in canonical schema but useful in raw)
   total_trades: [
     'totalTrades', 'Total Closed Trades', 'Total Trades', 'totalClosedTrades',
     'Total trades', 'numberOfTrades',
@@ -119,9 +123,11 @@ function _findStrategyJS(studyIdExpr /* string of JS expr or null */) {
         var s = sources[i];
         if (!s.metaInfo) continue;
         try {
-          var meta = s.metaInfo();
-          if (meta.is_price_study !== false) continue;
-          ${studyIdExpr ? `if (s.id !== ${studyIdExpr}) continue;` : ''}
+          // Strategy detection: tem reportData/ordersData/performance.
+          // is_price_study filter dropped — strategies podem ser overlay (price_study=true).
+          if (!s.reportData && !s.ordersData && !s.performance) continue;
+          var sId = (typeof s.id === 'function') ? s.id() : s.id;
+          ${studyIdExpr ? `if (sId !== ${studyIdExpr}) continue;` : ''}
           match = s;
           break;
         } catch(e) {}
@@ -213,18 +219,21 @@ function _sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 async function _openDateRangeMenu() {
   const opened = await evaluate(`
     (function() {
-      var panel = document.querySelector('[data-name="backtesting"]');
+      // TV removed [data-name=backtesting] in newer versions — fall back to bottom area
+      var panel = document.querySelector('[data-name="backtesting"]')
+        || document.querySelector('[class*="strategyReport"]')
+        || document.querySelector('[class*="layout__area--bottom"]');
       if (!panel) return { ok: false, error: 'Strategy Tester panel not found.' };
-      var btns = panel.querySelectorAll('button, [role="button"], div');
+      var btns = panel.querySelectorAll('button, [role="button"]');
       var target = null;
       var rx = /\\w+\\s+\\d+,\\s*\\d{4}\\s*[—-]\\s*\\w+\\s+\\d+,\\s*\\d{4}/;
       for (var i = 0; i < btns.length; i++) {
         var t = (btns[i].textContent || '').trim();
         if (rx.test(t) && btns[i].offsetParent !== null) { target = btns[i]; break; }
       }
-      if (!target) return { ok: false, error: 'Date-range button not found.' };
+      if (!target) return { ok: false, error: 'Date-range button not found in panel.' };
       target.click();
-      return { ok: true };
+      return { ok: true, button_text: (target.textContent || '').trim().substring(0, 60) };
     })()
   `);
   if (!opened || !opened.ok) throw new Error(opened?.error || 'Could not open date-range menu.');
@@ -238,24 +247,36 @@ async function _openDateRangeMenu() {
  * is unreliable for portal menus).
  */
 async function _findMenuItemCenter(label) {
+  // Strategy: among ALL elements whose textContent equals the label, pick the
+  // smallest-area visible one (the actual clickable cell, not a wrapper).
   const found = await evaluate(`
     (function() {
       var label = ${safeString(label)};
       var candidates = document.querySelectorAll('div, span, li, button, [role="menuitem"]');
-      var hit = null;
+      var hits = [];
       for (var i = 0; i < candidates.length; i++) {
         var el = candidates[i];
-        if (el.children && el.children.length === 0) {
-          var t = (el.textContent || '').trim();
-          if (t === label && el.offsetParent !== null) { hit = el; break; }
-        }
+        var t = (el.textContent || '').trim();
+        if (t !== label) continue;
+        if (el.offsetParent === null) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        hits.push({ el: el, area: r.width * r.height, r: r });
       }
-      if (!hit) return { ok: false };
-      var r = hit.getBoundingClientRect();
-      return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      if (hits.length === 0) return { ok: false };
+      hits.sort(function(a, b) { return a.area - b.area; });
+      var best = hits[0];
+      return {
+        ok: true,
+        x: best.r.left + best.r.width / 2,
+        y: best.r.top + best.r.height / 2,
+        chosen_area: best.area,
+        candidate_count: hits.length,
+        viewport: { w: window.innerWidth, h: window.innerHeight }
+      };
     })()
   `);
-  return found && found.ok ? { x: found.x, y: found.y } : null;
+  return found && found.ok ? { x: found.x, y: found.y, _meta: found } : null;
 }
 
 /** Dispatch a real mouse click via CDP at viewport coords (works for portals). */
@@ -395,6 +416,116 @@ async function _readInputsRaw(entity_id) {
   return data?.inputs || [];
 }
 
+/**
+ * Scrape the Strategy Tester panel innerText for metrics. The panel shows the
+ * canonical user-visible values computed over the full configured backtest
+ * range — these are what the user sees and trusts. Returns null if panel not
+ * found.
+ *
+ * Layout pattern (TV 3.x):
+ *   Strategy Report
+ *   <Strategy Name>
+ *   <Date Range>
+ *   Metrics | List of trades | More
+ *   <metric label>\n<value>\n<unit?>\n<percent?>
+ *
+ * We extract by label-then-next-line scan and parse number/% from values.
+ */
+async function _scrapePanelMetrics() {
+  const data = await evaluate(`
+    (function() {
+      var panel = document.querySelector('[data-name="backtesting"]')
+        || document.querySelector('[class*="strategyReport"]')
+        || document.querySelector('[class*="layout__area--bottom"]');
+      if (!panel) return null;
+      var text = panel.innerText || '';
+      if (!/Strategy Report/.test(text)) return null;
+      var lines = text.split('\\n').map(function(s) { return s.trim(); });
+      // Strip blanks but keep order
+      var clean = [];
+      for (var i = 0; i < lines.length; i++) if (lines[i]) clean.push(lines[i]);
+      function findAfter(label) {
+        for (var i = 0; i < clean.length; i++) {
+          if (clean[i] === label) {
+            // Return up to 4 next lines (value, unit, percent, etc.)
+            return clean.slice(i + 1, i + 5);
+          }
+        }
+        return null;
+      }
+      // Date range comes RIGHT after strategy name (line 2 typically)
+      var dateRange = null;
+      var rx = /\\w+\\s+\\d+,\\s*\\d{4}\\s*[—-]\\s*\\w+\\s+\\d+,\\s*\\d{4}/;
+      for (var li = 0; li < Math.min(clean.length, 6); li++) {
+        if (rx.test(clean[li])) { dateRange = clean[li]; break; }
+      }
+      var stratName = clean[1] && clean[1] !== 'Strategy Report' ? clean[1] : null;
+      return {
+        strategy_name: stratName,
+        date_range: dateRange,
+        total_pnl: findAfter('Total P&L'),
+        total_trades: findAfter('Total trades') || findAfter('Total Trades'),
+        profitable: findAfter('Profitable trades') || findAfter('Win Rate'),
+        profit_factor: findAfter('Profit factor') || findAfter('Profit Factor'),
+        max_dd: findAfter('Max equity drawdown') || findAfter('Max Drawdown'),
+      };
+    })()
+  `);
+  if (!data) return null;
+
+  const parseNumLike = (s) => {
+    if (typeof s !== 'string') return null;
+    // Strip currency symbols, commas, plus/minus, etc.
+    let cleaned = s.replace(/[\s,$€¥£]/g, '').replace(/USDT|USD|EUR|GBP|JPY/gi, '');
+    cleaned = cleaned.replace(/[+]/g, '');
+    const n = parseFloat(cleaned);
+    return Number.isFinite(n) ? n : null;
+  };
+  const isPct = (s) => typeof s === 'string' && /%$/.test(s.trim());
+  const stripPct = (s) => parseFloat(String(s).replace('%', '').trim());
+
+  const out = { raw: data, date_range: data.date_range, strategy_name: data.strategy_name };
+
+  // Total P&L: ["+434.25", "USDT", "+4.34%"] OR ["+434.25 USDT", "+4.34%"]
+  if (Array.isArray(data.total_pnl) && data.total_pnl.length > 0) {
+    const flat = data.total_pnl.join(' ');
+    const numMatch = flat.match(/[+\-]?[\d,]+\.?\d*/);
+    if (numMatch) out.net_profit = parseNumLike(numMatch[0]);
+    const pctMatch = flat.match(/([+\-]?\d+\.?\d*)%/);
+    if (pctMatch) out.net_profit_pct = parseFloat(pctMatch[1]) / 100;
+  }
+
+  // Total trades: ["194"]
+  if (Array.isArray(data.total_trades) && data.total_trades.length > 0) {
+    const t = parseNumLike(data.total_trades[0]);
+    if (t != null) out.total_trades = Math.round(t);
+  }
+
+  // Profitable trades: ["45.88%", "89/194"]
+  if (Array.isArray(data.profitable) && data.profitable.length > 0) {
+    for (const s of data.profitable) {
+      if (isPct(s)) { out.win_rate_pct = stripPct(s) / 100; break; }
+    }
+  }
+
+  // Profit factor: ["1.077"]
+  if (Array.isArray(data.profit_factor) && data.profit_factor.length > 0) {
+    const v = parseNumLike(data.profit_factor[0]);
+    if (v != null) out.profit_factor = v;
+  }
+
+  // Max DD: ["1,217.22", "USDT", "10.52%"]
+  if (Array.isArray(data.max_dd) && data.max_dd.length > 0) {
+    const flat = data.max_dd.join(' ');
+    const numMatch = flat.match(/[\d,]+\.?\d*/);
+    if (numMatch) out.max_drawdown_abs = parseNumLike(numMatch[0]);
+    const pctMatch = flat.match(/(\d+\.?\d*)%/);
+    if (pctMatch) out.max_drawdown_pct = parseFloat(pctMatch[1]) / 100;
+  }
+
+  return out;
+}
+
 // ---------- public API ----------
 
 /** Set a strategy as active (visible) and hide all OTHER strategies. */
@@ -411,20 +542,21 @@ export async function setActive({ study_id }) {
         var s = sources[i];
         if (!s.metaInfo) continue;
         try {
-          var meta = s.metaInfo();
-          if (meta.is_price_study !== false) continue;
-          if (s.id === ${safeString(study_id)}) {
+          // Strategy detection — has at least one of reportData/ordersData/performance
+          if (!s.reportData && !s.ordersData && !s.performance) continue;
+          var sId = (typeof s.id === 'function') ? s.id() : s.id;
+          if (sId === ${safeString(study_id)}) {
             found = true;
-            try { chart.getStudyById(s.id).setVisible(true); } catch(e) {}
+            try { chart.getStudyById(sId).setVisible(true); } catch(e) {}
           } else {
-            try { chart.getStudyById(s.id).setVisible(false); hidden.push(s.id); } catch(e) {}
+            try { chart.getStudyById(sId).setVisible(false); hidden.push(sId); } catch(e) {}
           }
         } catch(e) {}
       }
       return { found: found, hidden: hidden };
     })()
   `);
-  if (!result.found) throw new Error(`Strategy with study_id "${study_id}" not found among is_price_study=false sources.`);
+  if (!result.found) throw new Error(`Strategy with study_id "${study_id}" not found among data sources with reportData/ordersData/performance.`);
   // Give the tester a beat to refresh, then nudge update banner if shown.
   await _sleep(800);
   let recalculated = false;
@@ -581,14 +713,40 @@ export async function getSummary({ entity_id, include_trades = true } = {}) {
         try { rd = (typeof strat.performance === 'function') ? strat.performance() : strat.performance; } catch(e) {}
         rd = ${_unwrapJS('rd')};
       }
+      // TradingView's reportData has performance (top-level: sharpe, sortino,
+      // maxStrategyDrawDown, ...) AND performance.all (per-side: netProfit,
+      // profitFactor, percentProfitable, totalTrades). We flatten both into the
+      // same metrics dict, prefixing per-side ones with "long_"/"short_" only
+      // when they conflict with .all keys.
       var metrics = {};
-      if (rd && typeof rd === 'object') {
-        var keys = Object.keys(rd);
-        for (var k = 0; k < keys.length; k++) {
-          var v = rd[keys[k]];
-          if (v !== null && v !== undefined && typeof v !== 'function') metrics[keys[k]] = v;
+      function _flatten(obj, prefix) {
+        if (!obj || typeof obj !== 'object') return;
+        for (var kk in obj) {
+          if (!Object.prototype.hasOwnProperty.call(obj, kk)) continue;
+          var vv = obj[kk];
+          if (vv === null || vv === undefined || typeof vv === 'function') continue;
+          if (typeof vv !== 'object') {
+            metrics[prefix + kk] = vv;
+          }
         }
       }
+      var perfTop = rd && rd.performance && typeof rd.performance === 'object' ? rd.performance : rd;
+      if (perfTop && typeof perfTop === 'object') {
+        // Top-level scalars (sharpeRatio, sortinoRatio, maxStrategyDrawDown*, etc.)
+        _flatten(perfTop, '');
+        // 'all' bucket scalars (netProfit, profitFactor, percentProfitable, totalTrades, ...)
+        if (perfTop.all && typeof perfTop.all === 'object') _flatten(perfTop.all, '');
+        // Per-side breakdowns prefixed
+        if (perfTop.long && typeof perfTop.long === 'object') _flatten(perfTop.long, 'long_');
+        if (perfTop.short && typeof perfTop.short === 'object') _flatten(perfTop.short, 'short_');
+      }
+      // Also surface settings.dateRange.backtest so caller knows what range was used
+      if (rd && rd.settings && rd.settings.dateRange && rd.settings.dateRange.backtest) {
+        metrics._backtest_from_ms = rd.settings.dateRange.backtest.from;
+        metrics._backtest_to_ms = rd.settings.dateRange.backtest.to;
+      }
+      if (rd && rd.currency) metrics._currency = rd.currency;
+      if (Array.isArray(rd && rd.trades)) metrics._trade_count_from_report = rd.trades.length;
       // Pull orders for breakdown.
       var orders = null;
       try { orders = (typeof strat.ordersData === 'function') ? strat.ordersData() : strat.ordersData; } catch(e) {}
@@ -624,7 +782,28 @@ export async function getSummary({ entity_id, include_trades = true } = {}) {
 
   if (data && data.error) throw new Error(data.error);
 
+  // The TV strategy engine stores `_reportData` over a lazy-loaded subset of
+  // bars. The Strategy Tester PANEL however displays the metrics computed over
+  // the full configured backtest range — this is the user-visible truth.
+  // We scrape the panel text and OVERRIDE engine values when both are present.
+  const panelMetrics = await _scrapePanelMetrics();
+
   const { canonical, raw } = _normalizeMetrics(data.metrics || {});
+
+  // Merge: panel beats engine when present.
+  if (panelMetrics) {
+    if (panelMetrics.total_trades != null) canonical.total_trades = panelMetrics.total_trades;
+    if (panelMetrics.win_rate_pct != null) canonical.win_rate_pct = panelMetrics.win_rate_pct;
+    if (panelMetrics.profit_factor != null) canonical.profit_factor = panelMetrics.profit_factor;
+    if (panelMetrics.net_profit != null) canonical.net_profit = panelMetrics.net_profit;
+    if (panelMetrics.net_profit_pct != null) canonical.net_profit_pct = panelMetrics.net_profit_pct;
+    if (panelMetrics.max_drawdown_abs != null) canonical.max_drawdown_abs = panelMetrics.max_drawdown_abs;
+    if (panelMetrics.max_drawdown_pct != null) canonical.max_drawdown_pct = panelMetrics.max_drawdown_pct;
+    raw._panel = panelMetrics.raw;
+    raw._date_range = panelMetrics.date_range;
+    raw._strategy_name = panelMetrics.strategy_name;
+  }
+
   const orders = data.orders || [];
 
   // Categorize trades by exit type (best-effort).
