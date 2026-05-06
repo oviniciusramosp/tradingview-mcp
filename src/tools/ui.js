@@ -3,11 +3,13 @@ import { jsonResult } from './_format.js';
 import * as core from '../core/ui.js';
 
 export function registerUiTools(server) {
-  server.tool('ui_click', 'Click a UI element by aria-label, data-name, text content, or class substring', {
+  server.tool('ui_click', 'Click a UI element by aria-label, data-name, text content, or class substring. Now with partial/case-insensitive matching, visibility check, and granular error messages (matched-but-hidden, matched-but-disabled).', {
     by: z.enum(['aria-label', 'data-name', 'text', 'class-contains']).describe('Selector strategy'),
     value: z.string().describe('Value to match against the chosen selector strategy'),
-  }, async ({ by, value }) => {
-    try { return jsonResult(await core.click({ by, value })); }
+    partial: z.coerce.boolean().optional().describe('Match substring instead of exact (default false)'),
+    case_insensitive: z.coerce.boolean().optional().describe('Case-insensitive comparison for text/aria-label (default true)'),
+  }, async ({ by, value, partial, case_insensitive }) => {
+    try { return jsonResult(await core.click({ by, value, partial, case_insensitive })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -85,10 +87,11 @@ export function registerUiTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('ui_evaluate', 'Execute JavaScript code in the TradingView page context for advanced automation', {
+  server.tool('ui_evaluate', 'Execute JavaScript in the TradingView page context. Set await_promise:true to await Promises returned by the expression — saves round-trips when waiting on async operations.', {
     expression: z.string().describe('JavaScript expression to evaluate in the page context. Wrap in IIFE for complex logic.'),
-  }, async ({ expression }) => {
-    try { return jsonResult(await core.uiEvaluate({ expression })); }
+    await_promise: z.coerce.boolean().optional().describe('If the expression returns a Promise, await it before returning (default false).'),
+  }, async ({ expression, await_promise }) => {
+    try { return jsonResult(await core.uiEvaluate({ expression, await_promise })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 }

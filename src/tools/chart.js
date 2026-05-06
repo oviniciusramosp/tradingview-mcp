@@ -64,6 +64,11 @@ export function registerChartTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
+  server.tool('chart_get_scale_info', 'Get price scale metadata: log/lin, precision, min_move, min_tick. Critical for normalizing equity curves and computing R-multiples without DOM scraping.', {}, async () => {
+    try { return jsonResult(await core.getScaleInfo()); }
+    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+  });
+
   server.tool('symbol_search', 'Search for symbols by name or keyword', {
     query: z.string().describe('Search query (e.g., "AAPL", "crude oil", "ES")'),
     type: z.string().optional().describe('Filter by type (e.g., "stock", "futures", "crypto", "forex")'),

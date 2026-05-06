@@ -18,15 +18,30 @@ export function registerDataTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_strategy_results', 'Get strategy performance metrics from Strategy Tester', {}, async () => {
-    try { return jsonResult(await core.getStrategyResults()); }
+  server.tool('data_get_strategy_results', 'Get strategy performance metrics in CANONICAL schema (net_profit, net_profit_pct, profit_factor, win_rate_pct, max_drawdown_pct, total_trades, sharpe, etc.). Auto DOM fallback if internal API empty. Pass canonical:false for raw localized keys.', {
+    entity_id: z.string().optional().describe('Strategy study ID (omit to auto-detect first strategy)'),
+    canonical: z.coerce.boolean().optional().describe('Return canonical schema (default true). False returns raw localized keys.'),
+    fallback_to_dom: z.coerce.boolean().optional().describe('DOM scrape fallback if internal API empty (default true)'),
+  }, async ({ entity_id, canonical, fallback_to_dom }) => {
+    try { return jsonResult(await core.getStrategyResults({ entity_id, canonical, fallback_to_dom })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_trades', 'Get trade list from Strategy Tester', {
-    max_trades: z.coerce.number().optional().describe('Maximum trades to return'),
-  }, async ({ max_trades }) => {
-    try { return jsonResult(await core.getTrades({ max_trades })); }
+  server.tool('data_get_trades', 'Get trade list from Strategy Tester. Now returns up to 500 trades with deep field serialization (catches comment/signal/text) and exit_type categorization (FULL_SL, TP1, TP2, BE_AFTER_TP1, etc.).', {
+    max_trades: z.coerce.number().optional().describe('Maximum trades to return (default 100, max 500)'),
+    entity_id: z.string().optional().describe('Strategy study ID (omit to auto-detect)'),
+    deep: z.coerce.boolean().optional().describe('Serialize nested object fields one level deep (default true)'),
+  }, async ({ max_trades, entity_id, deep }) => {
+    try { return jsonResult(await core.getTrades({ max_trades, entity_id, deep })); }
+    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+  });
+
+  server.tool('data_export_full', 'Bulk export: OHLCV bars + every visible study series, aligned per bar. ONE call replaces per-bar valueAt() loops. Backed by chart.exportData() internal API.', {
+    include_studies: z.coerce.boolean().optional().describe('Include study columns (default true)'),
+    include_series: z.coerce.boolean().optional().describe('Include OHLCV series (default true)'),
+    count: z.coerce.number().optional().describe('Truncate to last N bars (default all)'),
+  }, async ({ include_studies, include_series, count }) => {
+    try { return jsonResult(await core.exportData({ include_studies, include_series, count })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 

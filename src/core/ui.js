@@ -3,28 +3,52 @@
  */
 import { evaluate, evaluateAsync, getClient } from '../connection.js';
 
-export async function click({ by, value }) {
+export async function click({ by, value, partial = false, case_insensitive = true }) {
   const escaped = JSON.stringify(value);
   const result = await evaluate(`
     (function() {
       var by = ${JSON.stringify(by)};
       var value = ${escaped};
+      var partial = ${partial ? 'true' : 'false'};
+      var ci = ${case_insensitive ? 'true' : 'false'};
       var el = null;
-      if (by === 'aria-label') el = document.querySelector('[aria-label="' + value.replace(/"/g, '\\\\"') + '"]');
-      else if (by === 'data-name') el = document.querySelector('[data-name="' + value.replace(/"/g, '\\\\"') + '"]');
-      else if (by === 'text') {
-        var candidates = document.querySelectorAll('button, a, [role="button"], [role="menuitem"], [role="tab"]');
+      var diagnostics = { matched_but_hidden: 0, matched_but_disabled: 0, total_text_candidates: 0 };
+      function visible(e) { if (!e) return false; if (e.offsetParent === null) return false; var st = window.getComputedStyle(e); if (st.display === 'none' || st.visibility === 'hidden') return false; var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+      if (by === 'aria-label') {
+        el = document.querySelector('[aria-label="' + value.replace(/"/g, '\\\\"') + '"]');
+        if (!el && partial) el = document.querySelector('[aria-label*="' + value.replace(/"/g, '\\\\"') + '"]');
+      } else if (by === 'data-name') {
+        el = document.querySelector('[data-name="' + value.replace(/"/g, '\\\\"') + '"]');
+      } else if (by === 'text') {
+        var candidates = document.querySelectorAll('button, a, [role="button"], [role="menuitem"], [role="tab"], [role="option"]');
+        diagnostics.total_text_candidates = candidates.length;
+        var needle = ci ? value.toLowerCase() : value;
         for (var i = 0; i < candidates.length; i++) {
-          var text = candidates[i].textContent.trim();
-          if (text === value || text.toLowerCase() === value.toLowerCase()) { el = candidates[i]; break; }
+          var c = candidates[i];
+          var raw = (c.innerText || c.textContent || '').trim();
+          var hay = ci ? raw.toLowerCase() : raw;
+          var match = partial ? (hay.indexOf(needle) !== -1) : (hay === needle);
+          if (!match) continue;
+          if (!visible(c)) { diagnostics.matched_but_hidden++; continue; }
+          if (c.disabled) { diagnostics.matched_but_disabled++; continue; }
+          el = c; break;
         }
-      } else if (by === 'class-contains') el = document.querySelector('[class*="' + value.replace(/"/g, '\\\\"') + '"]');
-      if (!el) return { found: false };
+      } else if (by === 'class-contains') {
+        el = document.querySelector('[class*="' + value.replace(/"/g, '\\\\"') + '"]');
+      }
+      if (!el) return { found: false, diagnostics: diagnostics };
       el.click();
-      return { found: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().substring(0, 80), aria_label: el.getAttribute('aria-label') || null, data_name: el.getAttribute('data-name') || null };
+      return { found: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().substring(0, 80), aria_label: el.getAttribute('aria-label') || null, data_name: el.getAttribute('data-name') || null, diagnostics: diagnostics };
     })()
   `);
-  if (!result || !result.found) throw new Error('No matching element found for ' + by + '="' + value + '"');
+  if (!result || !result.found) {
+    const d = result?.diagnostics || {};
+    let hint = '';
+    if (d.matched_but_hidden > 0) hint = ` (${d.matched_but_hidden} text matches found but hidden — try ui_hover/scroll first or by:'class-contains')`;
+    else if (d.matched_but_disabled > 0) hint = ` (${d.matched_but_disabled} text matches found but disabled)`;
+    else if (by === 'text') hint = ` (scanned ${d.total_text_candidates} candidates, try partial:true or use ui_find_element first)`;
+    throw new Error(`No matching element found for ${by}="${value}"${hint}`);
+  }
   return { success: true, clicked: result };
 }
 
@@ -287,7 +311,12 @@ export async function findElement({ query, strategy }) {
   return { success: true, query, strategy: strat, count: results?.length || 0, elements: results || [] };
 }
 
-export async function uiEvaluate({ expression }) {
-  const result = await evaluate(expression);
+export async function uiEvaluate({ expression, await_promise = false }) {
+  // If the expression returns a Promise, await_promise:true makes the CDP runtime resolve it
+  // before returning. Default false preserves backward compat. Saves round-trips when the user
+  // wants `setTimeout(..., 800)` style waits inside the JS instead of bash sleep.
+  const result = await_promise
+    ? await evaluateAsync(expression)
+    : await evaluate(expression);
   return { success: true, result };
 }

@@ -14,6 +14,9 @@ import { registerWatchlistTools } from './tools/watchlist.js';
 import { registerUiTools } from './tools/ui.js';
 import { registerPaneTools } from './tools/pane.js';
 import { registerTabTools } from './tools/tab.js';
+import { registerStrategyTesterTools } from './tools/strategy_tester.js';
+import { registerHttpTools } from './tools/http.js';
+import { registerWsTools } from './tools/ws.js';
 
 const server = new McpServer(
   {
@@ -22,49 +25,61 @@ const server = new McpServer(
     description: 'AI-assisted TradingView chart analysis and Pine Script development via Chrome DevTools Protocol',
   },
   {
-    instructions: `TradingView MCP — 78 tools for reading and controlling a live TradingView Desktop chart.
+    instructions: `TradingView MCP — tools for reading and controlling TradingView Desktop chart, plus server-side backtest via WebSocket.
 
-TOOL SELECTION GUIDE — use this to pick the right tool:
+TOOL SELECTION GUIDE:
 
-Reading your chart:
-- chart_get_state → get symbol, timeframe, all indicator names + entity IDs (call first)
-- data_get_study_values → get current numeric values from ALL visible indicators (RSI, MACD, BB, EMA, etc.)
-- quote_get → get real-time price snapshot (last, OHLC, volume)
-- data_get_ohlcv → get price bars. ALWAYS pass summary=true unless you need individual bars
+Reading the chart:
+- chart_get_state → symbol, timeframe, indicator entity IDs (call first)
+- data_get_study_values → numeric values of all visible indicators
+- quote_get → real-time price snapshot
+- data_get_ohlcv → bar data. ALWAYS pass summary=true unless you need individual bars
+- data_export_full → ONE call returns OHLCV + every study series aligned per bar (replaces per-bar valueAt loops)
+- chart_get_scale_info → log/lin, precision, min_tick (for normalizing equity curves)
 
-Reading custom Pine indicator output (line.new/label.new/table.new/box.new drawings):
-- data_get_pine_lines → horizontal price levels from custom indicators (deduplicated, sorted)
-- data_get_pine_labels → text annotations with prices ("PDH 24550", "Bias Long", etc.)
-- data_get_pine_tables → table data as formatted rows (session stats, analytics dashboards)
-- data_get_pine_boxes → price zones as {high, low} pairs
-- ALWAYS pass study_filter to target a specific indicator by name (e.g., study_filter="Profiler")
-- Indicators must be VISIBLE on chart for these to work
+Reading custom Pine indicator output:
+- data_get_pine_lines / labels / tables / boxes — pass study_filter to target one indicator. Indicator must be VISIBLE.
 
-Changing the chart:
-- chart_set_symbol, chart_set_timeframe, chart_set_type → change ticker/resolution/style
-- chart_manage_indicator → add/remove studies. USE FULL NAMES: "Relative Strength Index" not "RSI"
-- chart_scroll_to_date → jump to a date (ISO format)
-- indicator_set_inputs → change indicator settings (length, source, etc.)
+Changing the chart (auto-clicks "Update report" banner if a strategy is attached):
+- chart_set_symbol, chart_set_timeframe, chart_set_type
+- chart_manage_indicator → use FULL names: "Relative Strength Index" not "RSI"
+- indicator_set_inputs → accepts BOTH IDs (in_4) and labels ("TP1 Allocation %"). Auto-recalc.
+- indicator_get_inputs → introspect available labels/IDs/types/min/max for a study
+
+Strategy backtesting (HIGH-LEVEL — preferred over manual tools):
+- strategy_tester_configure({ study_id, timeframe, range:"365d" }) → set strategy + TF + tester range, auto-recalc
+- strategy_tester_get_summary → CANONICAL metrics (net_profit_pct, profit_factor, win_rate_pct, max_drawdown_pct, ...) + exit-type breakdown (FULL_SL/TP1/TP2/BE_AFTER_TP1)
+- strategy_tester_set_inputs({ entity_id, inputs:{ "TP1 Allocation %": 90 } }) → label-aware
+- strategy_tester_set_active({ study_id }) → focus a strategy in multi-strategy charts
+- strategy_tester_set_backtest_range({ preset:"365d" }) → tester date range
+- strategy_tester_export_trades → JSON with parsed exit_type per trade
+- strategy_tester_sweep({ symbols, param_grid }) → replaces broken batch_run
+
+Strategy backtesting WITHOUT chart (server-side WebSocket — fastest, no UI):
+- strategy_backtest_ws({ source, symbol, timeframe, from, to, inputs }) → metrics+trades+equity in ONE call, no chart needed
+- strategy_param_sweep_ws({ source, grid }) → parallel sweep
+- strategy_walk_forward_ws({ source, windows }) → robustness across windows
+- data_get_ohlcv_ws → bulk OHLCV without chart
+
+Authenticated HTTP (reuses Electron's cookies):
+- tv_scanner_run({ market, columns, filter }) → pre-filter universe (replaces symbol-by-symbol chart switching)
+- pine_get_by_id → fetch a published Pine script's source
+- pine_list_filtered → list saved/published/favorites
 
 Pine Script development:
-- pine_set_source → inject code, pine_smart_compile → compile + check errors
-- pine_get_errors → read errors, pine_get_console → read log output
-- WARNING: pine_get_source can return 200KB+ for complex scripts — avoid unless editing
+- pine_check → compile via TV server (NO chart needed) — use as STEP 0 always
+- pine_set_source → pine_smart_compile → pine_get_errors → pine_get_console
+- WARNING: pine_get_source can return 200KB+ — avoid unless editing
 
-Screenshots: capture_screenshot → regions: "full", "chart", "strategy_tester"
-Replay: replay_start → replay_step → replay_trade → replay_status → replay_stop
-Batch: batch_run → run action across multiple symbols/timeframes
-Drawing: draw_shape → horizontal_line, trend_line, rectangle, text
-Alerts: alert_create, alert_list, alert_delete
-Launch: tv_launch → auto-detect and start TradingView with CDP on any platform
-Panes: pane_list, pane_set_layout (s, 2h, 2v, 4, 6, 8), pane_focus, pane_set_symbol
-Tabs: tab_list, tab_new, tab_close, tab_switch
+Other:
+- capture_screenshot, replay_start/step/trade/stop, draw_shape, alert_*, tv_launch, layout_list/switch
 
 CONTEXT MANAGEMENT:
-- ALWAYS use summary=true on data_get_ohlcv
-- ALWAYS use study_filter on pine tools when you know which indicator you want
-- NEVER use verbose=true unless user specifically asks for raw data
-- Prefer capture_screenshot for visual context over pulling large datasets
+- summary=true on data_get_ohlcv
+- study_filter on pine tools when you know the target
+- canonical=true (default) on data_get_strategy_results — DON'T re-parse localized keys
+- "Update report" banner is auto-handled by strategy_tester_* / chart_set_* / indicator_set_inputs
+- For server-side backtest, prefer strategy_backtest_ws (no chart UI, fastest)
 - Call chart_get_state ONCE at start, reuse entity IDs`,
   }
 );
@@ -84,6 +99,9 @@ registerWatchlistTools(server);
 registerUiTools(server);
 registerPaneTools(server);
 registerTabTools(server);
+registerStrategyTesterTools(server);
+registerHttpTools(server);
+registerWsTools(server);
 
 // Startup notice (stderr so it doesn't interfere with MCP stdio protocol)
 process.stderr.write('⚠  tradingview-mcp  |  Unofficial tool. Not affiliated with TradingView Inc. or Anthropic.\n');

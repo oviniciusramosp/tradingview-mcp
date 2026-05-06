@@ -4,9 +4,73 @@
 import { evaluate, evaluateAsync, KNOWN_PATHS, safeString } from '../connection.js';
 
 const MAX_OHLCV_BARS = 500;
-const MAX_TRADES = 20;
+const MAX_TRADES = 500; // raised from 20 — strategies routinely have hundreds of trades
 const CHART_API = KNOWN_PATHS.chartApi;
 const BARS_PATH = KNOWN_PATHS.mainSeriesBars;
+
+// ── Canonical metric schema ──
+// TradingView returns localized/cosmetic keys ("Net Profit", "Net profit (USD)").
+// We map them to a stable schema so downstream code doesn't have to re-parse.
+const METRIC_KEY_MAP = [
+  // [canonical, [aliases...]]
+  ['net_profit',         ['Net Profit', 'Net profit', 'netProfit', 'Net profit (USD)', 'Total P&L', 'totalPnL']],
+  ['net_profit_pct',     ['Net Profit %', 'Net profit %', 'netProfitPercent', 'Total P&L %']],
+  ['profit_factor',      ['Profit Factor', 'Profit factor', 'profitFactor']],
+  ['win_rate_pct',       ['Percent Profitable', 'Profitable trades', 'Win Rate', 'percentProfitable', 'winRate']],
+  ['max_drawdown_pct',   ['Max Drawdown %', 'Max equity drawdown %', 'maxDrawdownPercent', 'Max equity drawdown']],
+  ['max_drawdown_abs',   ['Max Drawdown', 'maxDrawdown', 'Max equity drawdown (USD)']],
+  ['total_trades',       ['Total Trades', 'Total trades', 'totalTrades', 'Total Closed Trades', 'totalOpenTrades']],
+  ['sharpe',             ['Sharpe Ratio', 'sharpeRatio', 'Sharpe']],
+  ['sortino',            ['Sortino Ratio', 'sortinoRatio', 'Sortino']],
+  ['avg_trade_pct',      ['Avg Trade %', 'Avg trade %', 'avgTradePercent', 'Average Trade']],
+  ['avg_winner_pct',     ['Avg Winning Trade %', 'Avg winning trade %', 'avgWinningTradePercent']],
+  ['avg_loser_pct',      ['Avg Losing Trade %', 'Avg losing trade %', 'avgLosingTradePercent']],
+  ['max_consecutive_losses', ['Max Consecutive Losses', 'Max consecutive losses', 'maxConsecutiveLosses']],
+  ['gross_profit',       ['Gross Profit', 'grossProfit']],
+  ['gross_loss',         ['Gross Loss', 'grossLoss']],
+];
+
+function normMetricKey(key) {
+  const k = String(key || '').trim();
+  for (const [canonical, aliases] of METRIC_KEY_MAP) {
+    if (aliases.includes(k) || aliases.some(a => a.toLowerCase() === k.toLowerCase())) return canonical;
+  }
+  return null;
+}
+
+function parseMetricNumber(val) {
+  if (typeof val === 'number') return val;
+  if (typeof val !== 'string') return null;
+  const s = val.replace(/[%,\s$€¥£]/g, '').replace(/[()]/g, '');
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function canonicalizeMetrics(rawMetrics) {
+  const canonical = {};
+  const remaining = {};
+  for (const [k, v] of Object.entries(rawMetrics || {})) {
+    const norm = normMetricKey(k);
+    if (norm && canonical[norm] === undefined) {
+      const num = parseMetricNumber(v);
+      canonical[norm] = num !== null ? num : v;
+    } else {
+      remaining[k] = v;
+    }
+  }
+  return { canonical, raw_remaining: remaining };
+}
+
+// Deep unwrap a TradingView WatchedValue / Promise-ish container, up to N levels.
+const UNWRAP_HELPER = `
+  function __unwrap(v, depth) {
+    if (depth === undefined) depth = 0;
+    if (depth > 4 || v === null || v === undefined) return v;
+    if (typeof v === 'object' && typeof v.value === 'function') return __unwrap(v.value(), depth + 1);
+    if (typeof v === 'object' && typeof v.spawn === 'function' && typeof v._value !== 'undefined') return __unwrap(v._value, depth + 1);
+    return v;
+  }
+`;
 
 function buildGraphicsJS(collectionName, mapKey, filter) {
   return `
@@ -132,73 +196,280 @@ export async function getIndicator({ entity_id }) {
   return { success: true, entity_id, visible: data?.visible, inputs };
 }
 
-export async function getStrategyResults() {
-  const results = await evaluate(`
+export async function getStrategyResults({ entity_id, fallback_to_dom = true, canonical = true } = {}) {
+  // Internal-API path first. Robust unwrap (up to 4 nesting levels of WatchedValue/Promise).
+  // Optional fallback: if internal API returns empty, scrape DOM panel innerText.
+  const idArg = entity_id ? safeString(entity_id) : 'null';
+  const apiResult = await evaluate(`
     (function() {
       try {
+        ${UNWRAP_HELPER}
         var chart = ${CHART_API}._chartWidget;
         var sources = chart.model().model().dataSources();
         var strat = null;
+        var targetId = ${idArg};
         for (var i = 0; i < sources.length; i++) {
           var s = sources[i];
-          if (s.metaInfo && s.metaInfo().is_price_study === false && (s.reportData || s.performance)) { strat = s; break; }
-        }
-        if (!strat) return {metrics: {}, source: 'internal_api', error: 'No strategy found on chart. Add a strategy indicator first.'};
-        var metrics = {};
-        if (strat.reportData) {
-          var rd = typeof strat.reportData === 'function' ? strat.reportData() : strat.reportData;
-          if (rd && typeof rd === 'object') {
-            if (typeof rd.value === 'function') rd = rd.value();
-            if (rd) { var keys = Object.keys(rd); for (var k = 0; k < keys.length; k++) { var val = rd[keys[k]]; if (val !== null && val !== undefined && typeof val !== 'function') metrics[keys[k]] = val; } }
+          if (!s.metaInfo) continue;
+          if (targetId) {
+            var sId = s.id ? (typeof s.id === 'function' ? s.id() : s.id) : null;
+            if (sId !== targetId) continue;
+          } else {
+            if (s.metaInfo().is_price_study !== false) continue;
+            if (!s.reportData && !s.performance) continue;
           }
+          strat = s; break;
         }
+        if (!strat) return { metrics: {}, source: 'internal_api', error: 'No strategy found on chart.' };
+
+        var metrics = {};
+        // Try reportData() (preferred — newer API)
+        try {
+          if (strat.reportData) {
+            var rd = typeof strat.reportData === 'function' ? strat.reportData() : strat.reportData;
+            rd = __unwrap(rd);
+            if (rd && typeof rd === 'object') {
+              for (var k in rd) {
+                if (!Object.prototype.hasOwnProperty.call(rd, k)) continue;
+                var v = __unwrap(rd[k]);
+                if (v === null || v === undefined || typeof v === 'function') continue;
+                if (typeof v === 'object') {
+                  // Nested: try a couple of common keys, otherwise stringify scalar leafs
+                  for (var kk in v) {
+                    if (!Object.prototype.hasOwnProperty.call(v, kk)) continue;
+                    var vv = __unwrap(v[kk]);
+                    if (vv !== null && vv !== undefined && typeof vv !== 'function' && typeof vv !== 'object') {
+                      metrics[k + '.' + kk] = vv;
+                    }
+                  }
+                  continue;
+                }
+                metrics[k] = v;
+              }
+            }
+          }
+        } catch(e) { /* fall through to performance() */ }
+
+        // Fallback: performance()
         if (Object.keys(metrics).length === 0 && strat.performance) {
-          var perf = strat.performance();
-          if (perf && typeof perf.value === 'function') perf = perf.value();
-          if (perf && typeof perf === 'object') { var pkeys = Object.keys(perf); for (var p = 0; p < pkeys.length; p++) { var pval = perf[pkeys[p]]; if (pval !== null && pval !== undefined && typeof pval !== 'function') metrics[pkeys[p]] = pval; } }
+          try {
+            var perf = strat.performance();
+            perf = __unwrap(perf);
+            if (perf && typeof perf === 'object') {
+              for (var pk in perf) {
+                if (!Object.prototype.hasOwnProperty.call(perf, pk)) continue;
+                var pv = __unwrap(perf[pk]);
+                if (pv !== null && pv !== undefined && typeof pv !== 'function' && typeof pv !== 'object') {
+                  metrics[pk] = pv;
+                }
+              }
+            }
+          } catch(e) {}
         }
-        return {metrics: metrics, source: 'internal_api'};
-      } catch(e) { return {metrics: {}, source: 'internal_api', error: e.message}; }
+
+        var stratName = '';
+        try { stratName = strat.metaInfo().description || strat.metaInfo().shortDescription || ''; } catch(e) {}
+        var stratId = null;
+        try { stratId = strat.id ? (typeof strat.id === 'function' ? strat.id() : strat.id) : null; } catch(e) {}
+
+        return { metrics: metrics, source: 'internal_api', strategy_name: stratName, strategy_id: stratId };
+      } catch(e) { return { metrics: {}, source: 'internal_api', error: e.message }; }
     })()
   `);
-  return { success: true, metric_count: Object.keys(results?.metrics || {}).length, source: results?.source, metrics: results?.metrics || {}, error: results?.error };
+
+  let metrics = apiResult?.metrics || {};
+
+  // DOM fallback if internal API came back empty
+  if (Object.keys(metrics).length === 0 && fallback_to_dom) {
+    const domResult = await evaluate(`
+      (function() {
+        var panel = document.querySelector('[data-name="backtesting"]') || document.querySelector('[class*="strategyReport"]');
+        if (!panel) return {};
+        var lines = (panel.innerText || '').split('\\n').map(function(s){return s.trim();}).filter(Boolean);
+        var out = {};
+        function pick(k) { var i = lines.findIndex(function(x){return x === k;}); if (i >= 0 && i+1 < lines.length) out[k] = lines[i+1]; }
+        ['Total P&L','Total trades','Profitable trades','Profit factor','Max equity drawdown',
+         'Net Profit','Total Trades','Win Rate','Sharpe Ratio','Sortino Ratio',
+         'Avg Trade','Max Drawdown','Gross Profit','Gross Loss'].forEach(pick);
+        return out;
+      })()
+    `);
+    if (domResult && Object.keys(domResult).length > 0) {
+      metrics = domResult;
+      apiResult.source = 'dom_fallback';
+    }
+  }
+
+  let canonicalOut, rawRemaining;
+  if (canonical) {
+    const c = canonicalizeMetrics(metrics);
+    canonicalOut = c.canonical;
+    rawRemaining = c.raw_remaining;
+  }
+
+  return {
+    success: true,
+    metric_count: Object.keys(metrics).length,
+    source: apiResult?.source,
+    strategy_name: apiResult?.strategy_name,
+    strategy_id: apiResult?.strategy_id,
+    metrics: canonical ? canonicalOut : metrics,
+    metrics_raw: canonical ? rawRemaining : undefined,
+    error: apiResult?.error,
+  };
 }
 
-export async function getTrades({ max_trades } = {}) {
-  const limit = Math.min(max_trades || 20, MAX_TRADES);
+// Trade exit-type categorization (Pine signal text patterns)
+const EXIT_PATTERNS = [
+  ['FULL_SL',       /full\s*sl|stop\s*loss|hit\s*sl/i],
+  ['TP3',           /\btp3\b/i],
+  ['TP2',           /\btp2\b/i],
+  ['BE_AFTER_TP1',  /be\s*after\s*tp1|breakeven\s*after\s*tp1|moved\s*to\s*be/i],
+  ['TP1_PARTIAL',   /\btp1\b.*partial|partial.*tp1|tp1\s*partial/i],
+  ['TP1',           /\btp1\b/i],
+  ['TP',            /\btp\b/i],
+  ['BE',            /\bbe\b|break\s*even/i],
+  ['TRAILING',      /trailing|trail\s*stop/i],
+];
+
+export function classifyExitType(signalText) {
+  const t = String(signalText || '');
+  if (!t) return null;
+  for (const [tag, re] of EXIT_PATTERNS) if (re.test(t)) return tag;
+  return 'OTHER';
+}
+
+export async function getTrades({ max_trades, entity_id, deep = true } = {}) {
+  const limit = Math.min(max_trades || 100, MAX_TRADES);
+  const idArg = entity_id ? safeString(entity_id) : 'null';
   const trades = await evaluate(`
     (function() {
       try {
+        ${UNWRAP_HELPER}
         var chart = ${CHART_API}._chartWidget;
         var sources = chart.model().model().dataSources();
         var strat = null;
+        var targetId = ${idArg};
         for (var i = 0; i < sources.length; i++) {
           var s = sources[i];
-          if (s.metaInfo && s.metaInfo().is_price_study === false && (s.ordersData || s.reportData)) { strat = s; break; }
+          if (!s.metaInfo) continue;
+          if (targetId) {
+            var sId = s.id ? (typeof s.id === 'function' ? s.id() : s.id) : null;
+            if (sId !== targetId) continue;
+          } else {
+            if (s.metaInfo().is_price_study !== false) continue;
+            if (!s.ordersData && !s.reportData) continue;
+          }
+          strat = s; break;
         }
-        if (!strat) return {trades: [], source: 'internal_api', error: 'No strategy found on chart.'};
+        if (!strat) return { trades: [], source: 'internal_api', error: 'No strategy found on chart.' };
+
         var orders = null;
-        if (strat.ordersData) { orders = typeof strat.ordersData === 'function' ? strat.ordersData() : strat.ordersData; if (orders && typeof orders.value === 'function') orders = orders.value(); }
-        if (!orders || !Array.isArray(orders)) {
-          if (strat._orders) orders = strat._orders;
-          else if (strat.tradesData) { orders = typeof strat.tradesData === 'function' ? strat.tradesData() : strat.tradesData; if (orders && typeof orders.value === 'function') orders = orders.value(); }
+        try {
+          if (strat.ordersData) {
+            orders = typeof strat.ordersData === 'function' ? strat.ordersData() : strat.ordersData;
+            orders = __unwrap(orders);
+          }
+        } catch(e) {}
+        if (!Array.isArray(orders)) {
+          if (Array.isArray(strat._orders)) orders = strat._orders;
+          else {
+            try {
+              if (strat.tradesData) {
+                orders = typeof strat.tradesData === 'function' ? strat.tradesData() : strat.tradesData;
+                orders = __unwrap(orders);
+              }
+            } catch(e) {}
+          }
         }
-        if (!orders || !Array.isArray(orders)) return {trades: [], source: 'internal_api', error: 'ordersData() returned non-array.'};
+        if (!Array.isArray(orders)) return { trades: [], source: 'internal_api', error: 'ordersData() returned non-array.' };
+
+        var deep = ${deep ? 'true' : 'false'};
         var result = [];
         for (var t = 0; t < Math.min(orders.length, ${limit}); t++) {
           var o = orders[t];
-          if (typeof o === 'object' && o !== null) {
-            var trade = {};
-            var okeys = Object.keys(o);
-            for (var k = 0; k < okeys.length; k++) { var v = o[okeys[k]]; if (v !== null && v !== undefined && typeof v !== 'function' && typeof v !== 'object') trade[okeys[k]] = v; }
-            result.push(trade);
+          if (typeof o !== 'object' || o === null) continue;
+          var trade = {};
+          for (var k in o) {
+            if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
+            var v = o[k];
+            if (v === null || v === undefined || typeof v === 'function') continue;
+            if (typeof v !== 'object') { trade[k] = v; continue; }
+            if (!deep) continue;
+            // Deep: pull scalar fields from one nesting level (catches signal/comment/text)
+            var inner = __unwrap(v);
+            if (typeof inner !== 'object' || inner === null) { trade[k] = inner; continue; }
+            for (var kk in inner) {
+              if (!Object.prototype.hasOwnProperty.call(inner, kk)) continue;
+              var vv = inner[kk];
+              if (vv === null || vv === undefined || typeof vv === 'function' || typeof vv === 'object') continue;
+              trade[k + '.' + kk] = vv;
+            }
           }
+          result.push(trade);
         }
-        return {trades: result, source: 'internal_api'};
-      } catch(e) { return {trades: [], source: 'internal_api', error: e.message}; }
+        return { trades: result, source: 'internal_api', total_orders: orders.length };
+      } catch(e) { return { trades: [], source: 'internal_api', error: e.message }; }
     })()
   `);
-  return { success: true, trade_count: trades?.trades?.length || 0, source: trades?.source, trades: trades?.trades || [], error: trades?.error };
+
+  // Categorize by exit type using common signal field names
+  const SIGNAL_KEYS = ['comment', 'signal', 'text', 'message', 'comment.text', 'signal.text', 'comment.value'];
+  const byExitType = {};
+  let totalExits = 0;
+  for (const tr of (trades?.trades || [])) {
+    let signal = null;
+    for (const k of SIGNAL_KEYS) { if (tr[k]) { signal = tr[k]; break; } }
+    const exit = classifyExitType(signal);
+    if (exit) {
+      tr.exit_type = exit;
+      byExitType[exit] = (byExitType[exit] || 0) + 1;
+      totalExits++;
+    }
+  }
+
+  return {
+    success: true,
+    trade_count: trades?.trades?.length || 0,
+    total_orders: trades?.total_orders,
+    source: trades?.source,
+    trades: trades?.trades || [],
+    summary: { total_exits: totalExits, by_exit_type: byExitType },
+    error: trades?.error,
+  };
+}
+
+/**
+ * Bulk export: OHLCV bars + every visible study series, aligned. One TV API call.
+ * Uses chart.exportData() — much cheaper than per-bar valueAt() loops.
+ */
+export async function exportData({ include_studies = true, include_series = true, count } = {}) {
+  const data = await evaluateAsync(`
+    new Promise(function(resolve, reject) {
+      try {
+        var api = ${CHART_API};
+        api.exportData({
+          includeTime: true,
+          includeSeries: ${include_series ? 'true' : 'false'},
+          includeStudies: ${include_studies ? 'true' : 'false'},
+        }).then(function(result) {
+          resolve(result || {});
+        }).catch(function(err) { reject(new Error(String(err && err.message || err))); });
+      } catch(e) { reject(e); }
+    })
+  `);
+
+  let bars = data?.data || [];
+  if (count && bars.length > count) bars = bars.slice(-count);
+
+  return {
+    success: true,
+    schema: data?.schema || null,
+    bar_count: bars.length,
+    series_columns: (data?.schema?.series || []).map(s => s.title || s),
+    study_columns: (data?.schema?.studies || []).map(s => s.title || s),
+    bars,
+  };
 }
 
 export async function getEquity() {

@@ -5,9 +5,71 @@ import { getClient, getTargetInfo, evaluate } from '../connection.js';
 import { existsSync } from 'fs';
 import { execSync, spawn } from 'child_process';
 
+const CDP_PORT = 9222;
+
+/**
+ * Distinguish between three CDP failure modes so callers can take the right action.
+ *  - TV_NOT_RUNNING: process not found → call tv_launch
+ *  - TV_RUNNING_WITHOUT_CDP: process found but port not listening → tv_launch with kill_existing=true
+ *  - CDP_CONNECTION_FAILED: port listens but handshake failed → diagnose deeper
+ */
+async function diagnose() {
+  // 1. Is the CDP port listening?
+  let portOpen = false;
+  try {
+    const r = await fetch(`http://localhost:${CDP_PORT}/json/version`);
+    portOpen = r.ok;
+  } catch { portOpen = false; }
+
+  // 2. Is the TradingView process running?
+  let processRunning = false;
+  try {
+    if (process.platform === 'win32') {
+      const out = execSync('tasklist /FI "IMAGENAME eq TradingView.exe"', { timeout: 3000 }).toString();
+      processRunning = /TradingView\.exe/i.test(out);
+    } else {
+      execSync('pgrep -f TradingView', { timeout: 3000 });
+      processRunning = true;
+    }
+  } catch { processRunning = false; }
+
+  if (!processRunning) {
+    return {
+      code: 'TV_NOT_RUNNING',
+      message: 'TradingView Desktop is not running.',
+      suggestion: 'Run tv_launch to start it with CDP enabled.',
+    };
+  }
+  if (processRunning && !portOpen) {
+    return {
+      code: 'TV_RUNNING_WITHOUT_CDP',
+      message: 'TradingView is running but was not started with --remote-debugging-port=' + CDP_PORT + '.',
+      suggestion: 'Run tv_launch({ kill_existing: true }) to restart with CDP enabled.',
+    };
+  }
+  return {
+    code: 'CDP_CONNECTION_FAILED',
+    message: 'CDP port is open but the chart target was unreachable.',
+    suggestion: 'TradingView may still be loading. Wait 5-10s and retry, or check that a chart tab is open.',
+  };
+}
+
 export async function healthCheck() {
-  await getClient();
-  const target = await getTargetInfo();
+  let target;
+  try {
+    await getClient();
+    target = await getTargetInfo();
+  } catch (err) {
+    const diag = await diagnose();
+    return {
+      success: false,
+      cdp_connected: false,
+      error_code: diag.code,
+      error: diag.message,
+      suggestion: diag.suggestion,
+      original_error: err.message,
+    };
+  }
 
   const state = await evaluate(`
     (function() {

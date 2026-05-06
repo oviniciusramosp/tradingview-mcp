@@ -127,3 +127,38 @@ Claude Code ←→ MCP Server (stdio) ←→ CDP (localhost:9222) ←→ Trading
 ```
 
 Pine graphics path: `study._graphics._primitivesCollection.dwglines.get('lines').get(false)._primitivesDataById`
+
+## Decision Tree — Backtest Workflow (NEW)
+
+### "Run a backtest of this strategy"
+Prefer the WebSocket path when you have the Pine source — it's faster and doesn't disturb the chart.
+
+1. Source available? → `strategy_backtest_ws({ source, symbol, timeframe, from, to, inputs, properties })`
+2. Strategy already attached to chart? → `strategy_tester_configure({ study_id, range: "365d" })` then `strategy_tester_get_summary()`
+
+### "Optimize parameters" / "Find best inputs"
+1. WS path (preferred): `strategy_param_sweep_ws({ source, symbol, timeframe, grid })`
+2. CDP path: `strategy_tester_sweep({ study_id, param_grid })`
+
+### "Test robustness across time"
+- `strategy_walk_forward_ws({ source, symbol, timeframe, windows: [{from, to}, ...] })`
+
+### "Pre-filter the universe before backtesting"
+- `tv_scanner_run({ market, columns, filter, sort })` to get candidate symbols
+
+### Backtest-specific context-management rules
+1. Always pass `summary: true` on equivalent OHLCV pulls
+2. `strategy_tester_get_summary` returns canonical schema — DON'T re-parse TV's localized keys
+3. Stale-report banner is auto-clicked by `strategy_tester_*` tools — don't manually click
+4. For multi-strategy charts: `strategy_tester_set_active({ study_id })` first; don't fight the tester
+5. `data_get_strategy_results` is now backed by the same internal API path as `strategy_tester_get_summary` — both return canonical schema. The latter is preferred (richer)
+
+### Output Size Estimates (NEW tools)
+| Tool | Typical Output |
+|------|---------------|
+| `strategy_tester_get_summary` | ~1-3 KB |
+| `strategy_tester_get_inputs` | ~1 KB |
+| `strategy_tester_export_trades` (JSON) | ~5-30 KB depending on trade count |
+| `strategy_backtest_ws` | ~3-10 KB (compact summary) |
+| `strategy_param_sweep_ws` (top-5) | ~2 KB |
+| `tv_scanner_run` (50 rows) | ~5-10 KB |

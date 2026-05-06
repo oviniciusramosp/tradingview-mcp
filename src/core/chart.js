@@ -3,8 +3,16 @@
  */
 import { evaluate as _evaluate, evaluateAsync as _evaluateAsync, safeString, requireFinite } from '../connection.js';
 import { waitForChartReady as _waitForChartReady } from '../wait.js';
+import { ensureReportFresh } from './freshness.js';
 
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
+
+// If the chart has a strategy attached, mutating the chart (symbol/tf/range) will trigger
+// a "Report is outdated" banner. We MUST click it and wait for stable metrics, otherwise
+// downstream backtest readings come back with stale values.
+async function maybeRefreshReport() {
+  try { return await ensureReportFresh({ timeoutMs: 6000 }); } catch { return { recalculated: false }; }
+}
 
 function _resolve(deps) {
   return {
@@ -49,7 +57,8 @@ export async function setSymbol({ symbol, _deps }) {
     })()
   `);
   const ready = await waitForChartReady(symbol);
-  return { success: true, symbol, chart_ready: ready };
+  const fresh = await maybeRefreshReport();
+  return { success: true, symbol, chart_ready: ready, report_recalculated: fresh.recalculated };
 }
 
 export async function setTimeframe({ timeframe, _deps }) {
@@ -61,7 +70,8 @@ export async function setTimeframe({ timeframe, _deps }) {
     })()
   `);
   const ready = await waitForChartReady(null, timeframe);
-  return { success: true, timeframe, chart_ready: ready };
+  const fresh = await maybeRefreshReport();
+  return { success: true, timeframe, chart_ready: ready, report_recalculated: fresh.recalculated };
 }
 
 export async function setType({ chart_type, _deps }) {
@@ -209,6 +219,39 @@ export async function symbolInfo() {
     })()
   `);
   return { success: true, ...result };
+}
+
+/**
+ * Read the price scale metadata for the main series — log/lin, precision, minMove.
+ * Critical for normalizing equity curves and computing R-multiples without DOM scraping.
+ */
+export async function getScaleInfo() {
+  const data = await _evaluate(`
+    (function() {
+      try {
+        var chart = ${CHART_API};
+        var ms = chart._chartWidget.model().mainSeries();
+        var fmt = ms.priceFormatter();
+        var ps = ms.priceScale();
+        var info = {};
+        try { info.precision = (fmt && typeof fmt.precision === 'function') ? fmt.precision() : null; } catch(e) {}
+        try { info.min_move = (fmt && typeof fmt.minMove === 'function') ? fmt.minMove() : null; } catch(e) {}
+        try { info.format_type = (fmt && typeof fmt.format === 'function') ? typeof fmt.format(1) : null; } catch(e) {}
+        try { info.is_log = (ps && typeof ps.isLog === 'function') ? ps.isLog() : null; } catch(e) {}
+        try { info.is_percentage = (ps && typeof ps.isPercentage === 'function') ? ps.isPercentage() : null; } catch(e) {}
+        try { info.auto_scale = (ps && typeof ps.isAutoScale === 'function') ? ps.isAutoScale() : null; } catch(e) {}
+        try {
+          var sym = chart.symbolExt() || {};
+          info.min_tick = sym.minmov ? sym.minmov / (sym.pricescale || 1) : null;
+          info.price_scale = sym.pricescale || null;
+          info.minmov = sym.minmov || null;
+        } catch(e) {}
+        return info;
+      } catch(e) { return { error: e.message }; }
+    })()
+  `);
+  if (data?.error) throw new Error(data.error);
+  return { success: true, ...data };
 }
 
 export async function symbolSearch({ query, type }) {
